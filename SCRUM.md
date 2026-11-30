@@ -6,7 +6,7 @@ Non-technical business owners and managers can upload their spreadsheets and ask
 ## Roles for Sprint 
 - Product Owner: Odesola David
 - Scrum Master: []
-- Developers: Odesola David,
+- Developers: Odesola David, Oreofe Iyiola
 
 ## Rhythm
 - Sprint: 2 weeks · Daily Scrum: Monday, Wednesday, and Friday at 18:00 (10 minutes)
