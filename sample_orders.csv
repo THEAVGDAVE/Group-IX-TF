@@ -1,0 +1,13 @@
+order_id,category,revenue,units,order_date,region
+1,Electronics,45000.50,3,2026-01-12,Lagos
+2,Electronics,38000.00,2,2026-01-15,Abuja
+3,Electronics,52000.25,4,2026-02-03,Lagos
+4,Furniture,12000.00,1,2026-01-20,Lagos
+5,Furniture,9500.75,2,2026-02-11,Kano
+6,Clothing,3200.00,8,2026-01-28,Abuja
+7,Clothing,4100.50,10,2026-02-14,Lagos
+8,Clothing,2900.00,6,2026-03-02,Kano
+9,Groceries,1500.00,30,2026-03-05,Lagos
+10,Groceries,1750.25,35,2026-03-09,Abuja
+11,Electronics,61000.00,5,2026-03-18,Kano
+12,Furniture,15000.00,2,2026-03-22,Abuja

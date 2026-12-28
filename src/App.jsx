@@ -1,6 +1,21 @@
-
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import "./index.css";
+import {
+  analysisToRecord,
+  analyze,
+  askHannah,
+  askToRecord,
+  checkHealth,
+  deleteDataset,
+  getInsights,
+  getPeriods,
+  getProfile,
+  getProfit,
+  getRows,
+  uploadDataset,
+} from "./api";
+
+const SAMPLE_ID = "ds_sample";
 
 const initialRows = [
   { Product: "Laptop", Region: "Lagos", Sales: 1250000, Profit: 310000, Orders: 18 },
@@ -117,69 +132,6 @@ function groupRows(rows, category, metric) {
     .sort((a, b) => b.value - a.value);
 }
 
-function analyseQuestion(question, rows) {
-  const columns = getColumns(rows);
-  const numericColumns = getNumericColumns(rows);
-  const lower = question.toLowerCase();
-
-  if (!rows.length || !numericColumns.length) {
-    return {
-      title: "More information needed",
-      summary: "This dataset does not contain a numeric column that can be analysed yet.",
-      metric: "—",
-      code: "# No numeric column found",
-      groups: [],
-    };
-  }
-
-  const preferredMetric = numericColumns.find((column) => {
-    const name = column.toLowerCase();
-    return (
-      (lower.includes("profit") && name.includes("profit")) ||
-      ((lower.includes("sales") || lower.includes("revenue")) &&
-        (name.includes("sales") || name.includes("revenue"))) ||
-      (lower.includes("order") && name.includes("order"))
-    );
-  });
-
-  const metric = preferredMetric || numericColumns[0];
-  const category =
-    columns.find((column) => !numericColumns.includes(column)) || columns[0];
-
-  const grouped = groupRows(rows, category, metric);
-  const total = getTotal(rows, metric);
-  const top = grouped[0];
-
-  if (lower.includes("total") || lower.includes("sum")) {
-    return {
-      title: `Total ${metric.toLowerCase()}`,
-      summary: `Across ${rows.length} records, the total ${metric.toLowerCase()} is ${money(total)}.`,
-      metric: money(total),
-      code: `total = df["${metric}"].sum()`,
-      groups: grouped,
-      category,
-      metricColumn: metric,
-    };
-  }
-
-  return {
-    title: `Top ${category.toLowerCase()} by ${metric.toLowerCase()}`,
-    summary: top
-      ? `${top.label} has the highest ${metric.toLowerCase()} in this dataset, with ${money(top.value)}. The total across all records is ${money(total)}.`
-      : "There is not enough information to compare these records.",
-    metric: top ? money(top.value) : "—",
-    code: `result = (
-    df.groupby("${category}")["${metric}"]
-      .sum()
-      .sort_values(ascending=False)
-)
-`,
-    groups: grouped,
-    category,
-    metricColumn: metric,
-  };
-}
-
 function App() {
   const [page, setPage] = useState("Overview");
   const [rows, setRows] = useState(initialRows);
@@ -189,12 +141,86 @@ function App() {
   const [messages, setMessages] = useState([]);
   const [history, setHistory] = useState([]);
   const [activeResult, setActiveResult] = useState(null);
-  const [showCode, setShowCode] = useState(false);
+  const [showMethod, setShowMethod] = useState(false);
   const [notice, setNotice] = useState("");
   const [search, setSearch] = useState("");
   const [dragging, setDragging] = useState(false);
+  const [datasetId, setDatasetId] = useState(SAMPLE_ID); // null = loaded for preview only (server unreachable)
+  const [server, setServer] = useState("checking"); // checking | online | offline
+  const [profile, setProfile] = useState(null);
+  const [asking, setAsking] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [insights, setInsights] = useState({ forId: null, status: "idle", data: null });
+  const [profitInfo, setProfitInfo] = useState({ forId: null, data: null });
+  const [rowsView, setRowsView] = useState(null); // the "rows behind this number" drawer
+  const rowsToken = useRef(0);
   const fileInput = useRef(null);
 
+  // Is the backend running? Re-check on load and whenever the user retries.
+  useEffect(() => {
+    let cancelled = false;
+    checkHealth()
+      .then(() => !cancelled && setServer("online"))
+      .catch(() => !cancelled && setServer("offline"));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // The server's own view of the columns (types, blanks) powers the quick analysis pickers.
+  useEffect(() => {
+    if (server !== "online" || !datasetId) return undefined;
+    let cancelled = false;
+    getProfile(datasetId)
+      .then((data) => !cancelled && setProfile(data))
+      .catch(() => !cancelled && setProfile(null));
+    return () => {
+      cancelled = true;
+    };
+  }, [server, datasetId]);
+
+  // What Hannah noticed in the file (plain statistics on the whole dataset, computed by the server).
+  useEffect(() => {
+    if (server !== "online" || !datasetId) return undefined;
+    let cancelled = false;
+    setInsights({ forId: datasetId, status: "loading", data: null });
+    getInsights(datasetId)
+      .then((data) => !cancelled && setInsights({ forId: datasetId, status: "ready", data }))
+      .catch(() => !cancelled && setInsights({ forId: datasetId, status: "error", data: null }));
+    return () => {
+      cancelled = true;
+    };
+  }, [server, datasetId]);
+
+  // Profit: read from a profit column, or calculated from sales and cost when the file allows it (never guessed).
+  useEffect(() => {
+    if (server !== "online" || !datasetId) return undefined;
+    let cancelled = false;
+    getProfit(datasetId)
+      .then((data) => !cancelled && setProfitInfo({ forId: datasetId, data }))
+      .catch(() => !cancelled && setProfitInfo({ forId: datasetId, data: null }));
+    return () => {
+      cancelled = true;
+    };
+  }, [server, datasetId]);
+
+  // Esc closes the rows drawer
+  useEffect(() => {
+    if (!rowsView) return undefined;
+    const onKey = (event) => event.key === "Escape" && setRowsView(null);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [rowsView]);
+
+  function retryServer() {
+    setServer("checking");
+    checkHealth()
+      .then(() => setServer("online"))
+      .catch(() => setServer("offline"));
+  }
+
+  const activeProfile = profile?.dataset_id === datasetId ? profile : null;
+  const activeInsights = insights.forId === datasetId ? insights : { status: "idle", data: null };
   const columns = useMemo(() => getColumns(rows), [rows]);
   const numericColumns = useMemo(() => getNumericColumns(rows), [rows]);
 
@@ -203,12 +229,14 @@ function App() {
       /sales|revenue|amount/i.test(column)
     ) || numericColumns[0];
 
+  // Offline fallback only: a column called "profit" (but not a margin or percentage column)
   const profitColumn = numericColumns.find((column) =>
-    /profit/i.test(column)
+    /profit/i.test(column) && !/margin|pct|percent|rate|ratio/i.test(column)
   );
+  const serverProfit = profitInfo.forId === datasetId ? profitInfo.data : null;
+  const profitCard = describeProfit(serverProfit, profitColumn, profitColumn ? getTotal(rows, profitColumn) : 0);
 
   const totalSales = primaryMetric ? getTotal(rows, primaryMetric) : 0;
-  const totalProfit = profitColumn ? getTotal(rows, profitColumn) : 0;
   const totalOrders = numericColumns.find((column) =>
     /orders|quantity|units/i.test(column)
   );
@@ -252,73 +280,167 @@ function App() {
       return;
     }
 
+    let parsed;
     try {
-      const text = await file.text();
-      const parsed = parseCSV(text);
-
+      parsed = parseCSV(await file.text());
       if (!parsed.length || !Object.keys(parsed[0]).length) {
         throw new Error("No usable data was found in this file.");
       }
-
-      setRows(parsed);
-      setFileName(file.name);
-      setIsSample(false);
-      setHistory([]);
-      setMessages([]);
-      setActiveResult(null);
-      setSearch("");
-      setNotice(`${file.name} was loaded successfully.`);
-      setPage("Datasets");
     } catch (error) {
       setNotice(error.message || "We could not read this file. Check the file and try again.");
+      return;
     }
+
+    // The browser keeps a quick preview; the server holds the full file and does the real analysis.
+    setUploading(true);
+    let newId = null;
+    let uploadNote = `${file.name} was loaded successfully.`;
+    try {
+      const uploaded = await uploadDataset(file);
+      newId = uploaded.dataset_id;
+      setServer("online");
+    } catch (error) {
+      if (error.code === "OFFLINE") setServer("offline");
+      uploadNote =
+        error.code === "OFFLINE"
+          ? `${file.name} is shown as a preview only. Start the Hannah backend to analyse it.`
+          : `${file.name} could not be prepared for analysis: ${error.message}`;
+    }
+    setUploading(false);
+
+    if (datasetId && datasetId !== SAMPLE_ID) deleteDataset(datasetId); // free the previous upload
+    setRows(parsed);
+    setFileName(file.name);
+    setIsSample(false);
+    setDatasetId(newId);
+    setProfile(null);
+    setRowsView(null);
+    setHistory([]);
+    setMessages([]);
+    setActiveResult(null);
+    setSearch("");
+    setNotice(uploadNote);
+    setPage("Datasets");
   }
 
-  function sendQuestion(value = question) {
+  function offlineMessage() {
+    return datasetId
+      ? "Hannah couldn't reach the server. Check that the backend is running and try again."
+      : "This file is only a preview. Start the Hannah backend and upload it again to analyse it.";
+  }
+
+  async function sendQuestion(value = question) {
     const cleanQuestion = value.trim();
-    if (!cleanQuestion) return;
+    if (!cleanQuestion || asking) return;
 
     if (!rows.length) {
       setNotice("Upload a dataset before asking a question.");
       return;
     }
 
-    const result = analyseQuestion(cleanQuestion, rows);
-    const record = {
-      id: Date.now(),
-      question: cleanQuestion,
-      title: result.title,
-      summary: result.summary,
-      metric: result.metric,
-      date: new Date().toLocaleString(),
-      code: result.code,
-      groups: result.groups,
-      category: result.category,
-      metricColumn: result.metricColumn,
-    };
-
-    setMessages((current) => [
-      ...current,
-      { role: "user", text: cleanQuestion },
-      { role: "assistant", text: result.summary, result: record },
-    ]);
-    setHistory((current) => [record, ...current]);
-    setActiveResult(record);
     setQuestion("");
-    setShowCode(false);
     setPage("Ask Hannah");
+    setMessages((current) => [...current, { role: "user", text: cleanQuestion }]);
+
+    if (!datasetId || server === "offline") {
+      setMessages((current) => [...current, { role: "assistant", text: offlineMessage(), failed: true }]);
+      return;
+    }
+
+    setAsking(true);
+    try {
+      const record = askToRecord(await askHannah(datasetId, cleanQuestion), cleanQuestion);
+      setMessages((current) => [...current, { role: "assistant", text: record.summary, result: record }]);
+      setHistory((current) => [record, ...current]);
+      setActiveResult(record);
+      setShowMethod(false);
+    } catch (error) {
+      if (error.code === "OFFLINE") setServer("offline");
+      setMessages((current) => [...current, { role: "assistant", text: error.message, failed: true }]);
+    } finally {
+      setAsking(false);
+    }
   }
 
-  function useHistoryItem(item) {
+  // One of the quick analysis buttons. Returns an error message to show next to the buttons, or "".
+  async function runQuickAnalysis(request) {
+    if (!datasetId || server !== "online") return offlineMessage();
+    try {
+      const record = analysisToRecord(await analyze(datasetId, request));
+      setHistory((current) => [record, ...current]);
+      setActiveResult(record);
+      setShowMethod(false);
+      setNotice("");
+      setPage("Analytics");
+      return "";
+    } catch (error) {
+      if (error.code === "OFFLINE") setServer("offline");
+      return error.message;
+    }
+  }
+
+  function openHistoryItem(item) {
     setActiveResult(item);
-    setShowCode(false);
+    setShowMethod(false);
     setPage("Analytics");
   }
 
+  // "Show me the rows behind this number": opens the drawer and asks the server for the exact rows.
+  async function openRows(request, title) {
+    if (!datasetId || server !== "online") {
+      setNotice(offlineMessage());
+      return;
+    }
+    const token = ++rowsToken.current;
+    setRowsView({ title, request, status: "loading", rows: [], columns: [], total: 0, scope: "", sortedBy: null, notes: [], hasMore: false, error: "" });
+    try {
+      const data = await getRows(datasetId, request);
+      if (token !== rowsToken.current) return;
+      setRowsView((view) => view && {
+        ...view, status: "ready", rows: data.rows, columns: data.columns, total: data.total_matches,
+        scope: data.scope, sortedBy: data.sorted_by, notes: data.notes, hasMore: data.has_more,
+      });
+    } catch (error) {
+      if (token !== rowsToken.current) return;
+      setRowsView((view) => view && { ...view, status: "error", error: error.message });
+    }
+  }
+
+  async function moreRows() {
+    if (!rowsView || rowsView.status !== "ready") return;
+    const token = rowsToken.current;
+    const view = rowsView;
+    setRowsView({ ...view, status: "loadingMore" });
+    try {
+      const data = await getRows(datasetId, { ...view.request, offset: view.rows.length });
+      if (token !== rowsToken.current) return;
+      setRowsView((current) => current && {
+        ...current, status: "ready", rows: [...current.rows, ...data.rows], hasMore: data.has_more, total: data.total_matches,
+      });
+    } catch (error) {
+      if (token !== rowsToken.current) return;
+      setRowsView((current) => current && { ...current, status: "ready", error: error.message });
+    }
+  }
+
+  // Buttons on an insight card: open rows, or run the matching analysis.
+  async function runInsightAction(item, action) {
+    if (action.type === "rows") {
+      openRows(action.request, item.title);
+      return;
+    }
+    const message = await runQuickAnalysis(action.request);
+    if (message) setNotice(message);
+  }
+
   function resetDataset() {
+    if (datasetId && datasetId !== SAMPLE_ID) deleteDataset(datasetId);
     setRows(initialRows);
     setFileName("Sample sales dataset");
     setIsSample(true);
+    setDatasetId(SAMPLE_ID);
+    setProfile(null);
+    setRowsView(null);
     setHistory([]);
     setMessages([]);
     setActiveResult(null);
@@ -343,6 +465,24 @@ function App() {
       ],
     },
   ];
+
+  function renderQuickAnalysis() {
+    return (
+      <QuickAnalysis
+        key={datasetId || "preview"}
+        profile={activeProfile}
+        datasetId={datasetId}
+        server={server}
+        previewOnly={!datasetId}
+        onRun={runQuickAnalysis}
+        onRetry={retryServer}
+      />
+    );
+  }
+
+  function renderInsights() {
+    return <InsightsPanel state={activeInsights} onAction={runInsightAction} />;
+  }
 
   function renderOverview() {
     return (
@@ -383,12 +523,7 @@ function App() {
             detail="Total across all records"
             symbol="₦"
           />
-          <MetricCard
-            label={profitColumn || "Profit"}
-            value={profitColumn ? money(totalProfit) : "Not available"}
-            detail={profitColumn ? "Total recorded profit" : "No profit column detected"}
-            symbol="↗"
-          />
+          <MetricCard label="Profit" value={profitCard.value} detail={profitCard.detail} symbol="↗" />
           <MetricCard
             label="Records"
             value={number(rows.length)}
@@ -402,6 +537,12 @@ function App() {
             symbol="⌗"
           />
         </div>
+
+        {serverProfit && <p className="metric-note">{profitNote(serverProfit)}</p>}
+
+        {renderInsights()}
+
+        {renderQuickAnalysis()}
 
         <div className="dashboard-grid">
           <section className="panel chart-panel">
@@ -464,7 +605,7 @@ function App() {
           {history.length ? (
             <div className="activity-list">
               {history.slice(0, 4).map((item) => (
-                <button className="activity-row" key={item.id} onClick={() => useHistoryItem(item)}>
+                <button className="activity-row" key={item.id} onClick={() => openHistoryItem(item)}>
                   <span className="activity-icon">↗</span>
                   <span className="activity-copy">
                     <strong>{item.question}</strong>
@@ -527,11 +668,13 @@ function App() {
             if (event.key === "Enter" || event.key === " ") fileInput.current?.click();
           }}
         >
-          <div className="upload-icon">↑</div>
-          <strong>Drop a spreadsheet here, or browse files</strong>
+          <div className="upload-icon">{uploading ? "…" : "↑"}</div>
+          <strong>{uploading ? "Preparing your file…" : "Drop a spreadsheet here, or browse files"}</strong>
           <p>CSV and XLSX files · Maximum file size: 20 MB</p>
-          <span className="upload-link">Choose a file</span>
+          <span className="upload-link">{uploading ? "Please wait" : "Choose a file"}</span>
         </section>
+
+        {renderInsights()}
 
         <div className="section-heading dataset-section-heading">
           <div>
@@ -548,7 +691,10 @@ function App() {
               <strong>{fileName}</strong>
               <small>{number(rows.length)} rows · {columns.length} columns</small>
             </div>
-            <span className="file-status"><span className="status-dot" /> Ready</span>
+            <span className="file-status">
+              <span className={`status-dot ${datasetId && server === "online" ? "" : "status-dot-off"}`} />
+              {datasetId && server === "online" ? "Ready" : "Preview only"}
+            </span>
             <button className="text-button" onClick={resetDataset}>Reset</button>
           </div>
         </section>
@@ -652,7 +798,7 @@ function App() {
           ) : (
             <div className="message-list">
               {messages.map((message, index) => (
-                <div className={`message message-${message.role}`} key={index}>
+                <div className={`message message-${message.role} ${message.failed ? "message-failed" : ""}`} key={index}>
                   {message.role === "assistant" && <div className="hannah-mark message-mark">H</div>}
                   <div className="message-body">
                     <small>{message.role === "assistant" ? "HANNAH" : "YOU"}</small>
@@ -661,7 +807,7 @@ function App() {
                       <div className="inline-result">
                         <span className="eyebrow">RESULT</span>
                         <strong>{message.result.metric}</strong>
-                        <button className="text-button" onClick={() => useHistoryItem(message.result)}>
+                        <button className="text-button" onClick={() => openHistoryItem(message.result)}>
                           View full analysis →
                         </button>
                       </div>
@@ -669,6 +815,15 @@ function App() {
                   </div>
                 </div>
               ))}
+              {asking && (
+                <div className="message message-assistant">
+                  <div className="hannah-mark message-mark">H</div>
+                  <div className="message-body">
+                    <small>HANNAH</small>
+                    <p className="thinking">Hannah is working through your data<span>.</span><span>.</span><span>.</span></p>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -687,14 +842,14 @@ function App() {
             />
             <div className="composer-footer">
               <span>Press Enter to send · Shift + Enter for a new line</span>
-              <button className="button button-primary" onClick={() => sendQuestion()} disabled={!question.trim()}>
+              <button className="button button-primary" onClick={() => sendQuestion()} disabled={!question.trim() || asking}>
                 Send question <span>↑</span>
               </button>
             </div>
           </div>
         </section>
         <p className="prototype-note">
-          Prototype mode: answers currently use simple local calculations. Connect the backend to enable Hannah's full AI analysis.
+          Hannah calculates every number on your full dataset. If a question needs a column that isn't there, she'll say so instead of guessing.
         </p>
       </>
     );
@@ -716,44 +871,20 @@ function App() {
           </button>
         </div>
 
-        {activeResult ? (
-          <>
-            <section className="panel result-summary">
-              <div className="result-heading">
-                <div>
-                  <p className="eyebrow">ANALYSIS RESULT</p>
-                  <h2>{activeResult.title}</h2>
-                  <p>{activeResult.question}</p>
-                </div>
-                <span className="result-tag">Calculated result</span>
-              </div>
-              <div className="result-value">{activeResult.metric}</div>
-              <p className="result-explanation">{activeResult.summary}</p>
-              <button className="text-button code-toggle" onClick={() => setShowCode(!showCode)}>
-                {showCode ? "Hide generated code ↑" : "View generated code ↓"}
-              </button>
-              {showCode && <pre className="code-view">{activeResult.code}</pre>}
-            </section>
+        {renderQuickAnalysis()}
 
-            <section className="panel chart-panel result-chart">
-              <div className="panel-heading">
-                <div>
-                  <h2>Breakdown</h2>
-                  <p>Values grouped by category.</p>
-                </div>
-              </div>
-              {activeResult.groups?.length ? (
-                <BarChart data={activeResult.groups.slice(0, 10)} />
-              ) : (
-                <EmptyState title="No breakdown available" text="This result does not contain grouped values." />
-              )}
-            </section>
-          </>
+        {activeResult ? (
+          <ResultCard
+            result={activeResult}
+            showMethod={showMethod}
+            onToggleMethod={() => setShowMethod(!showMethod)}
+            onRows={openRows}
+          />
         ) : (
           <section className="panel empty-analysis">
             <div className="empty-icon">▥</div>
             <h2>No analysis selected</h2>
-            <p>Ask Hannah a question to generate an analysis, or choose a previous result from your history.</p>
+            <p>Press one of the quick analysis buttons above, ask Hannah a question, or choose a previous result from your history.</p>
             <button className="button button-primary" onClick={() => openPage("Ask Hannah")}>
               Start an analysis
             </button>
@@ -779,7 +910,7 @@ function App() {
         <section className="panel history-panel">
           {history.length ? (
             history.map((item) => (
-              <button className="history-row" key={item.id} onClick={() => useHistoryItem(item)}>
+              <button className="history-row" key={item.id} onClick={() => openHistoryItem(item)}>
                 <span className="activity-icon">↗</span>
                 <span className="history-copy">
                   <strong>{item.question}</strong>
@@ -869,7 +1000,10 @@ function App() {
             <span>Workspace</span><span>/</span><strong>{page}</strong>
           </div>
           <div className="topbar-right">
-            <span className="workspace-status"><span className="status-dot" /> Workspace</span>
+            <button className="workspace-status" onClick={retryServer} title="Check the connection to Hannah's server">
+              <span className={`status-dot ${server === "online" ? "" : "status-dot-off"}`} />
+              {server === "online" ? "Hannah connected" : server === "checking" ? "Connecting…" : "Server offline · retry"}
+            </button>
             <div className="topbar-avatar">U</div>
           </div>
         </header>
@@ -888,8 +1022,32 @@ function App() {
           </footer>
         </div>
       </main>
+      {rowsView && <RowsDrawer view={rowsView} onClose={() => setRowsView(null)} onMore={moreRows} />}
     </div>
   );
+}
+
+// The profit card. The server decides (and shows its working); the browser only guesses when the server is unreachable.
+function describeProfit(server, localColumn, localTotal) {
+  if (server) {
+    if (server.status === "found" || server.status === "calculated") {
+      const [a, b, c] = server.columns;
+      const how = server.status === "found" ? `From “${a}”` : c ? `(${a} − ${b}) × ${c}` : `${a} − ${b}`;
+      return { value: server.display, detail: server.margin_pct != null ? `${how} · ${server.margin_pct}% margin` : how };
+    }
+    if (server.status === "ambiguous") return { value: "Unclear", detail: "Several possible columns" };
+    return { value: "Not available", detail: "Needs a profit column, or sales and cost" };
+  }
+  return localColumn
+    ? { value: money(localTotal), detail: "Total recorded profit" }
+    : { value: "Not available", detail: "No profit column detected" };
+}
+
+function profitNote(server) {
+  if (server.status === "found" || server.status === "calculated") {
+    return `${server.how}${server.notes.length ? ` ${server.notes.join(". ")}.` : ""}`;
+  }
+  return server.hint;
 }
 
 function MetricCard({ label, value, detail, symbol }) {
@@ -903,45 +1061,547 @@ function MetricCard({ label, value, detail, symbol }) {
 }
 
 function BarChart({ data }) {
-  const max = Math.max(...data.map((item) => item.value), 1);
+  const max = Math.max(...data.map((item) => Number(item.value) || 0), 1);
   return (
     <div className="bar-chart">
       {data.map((item) => (
         <div className="bar-row" key={item.label}>
           <span className="bar-label" title={item.label}>{item.label}</span>
           <div className="bar-track">
-            <div className="bar-fill" style={{ width: `${Math.max((item.value / max) * 100, 2)}%` }} />
+            <div className="bar-fill" style={{ width: `${Math.max(((Number(item.value) || 0) / max) * 100, 2)}%` }} />
           </div>
-          <span className="bar-value">{money(item.value)}</span>
+          <span className="bar-value">{item.display ?? money(item.value)}</span>
         </div>
       ))}
     </div>
   );
 }
 
-function DataTable({ rows, columns }) {
+const QUICK_ACTIONS = [
+  { id: "highest", label: "Highest", symbol: "▲", hint: "Largest value in a column", needs: ["number"] },
+  { id: "lowest", label: "Lowest", symbol: "▼", hint: "Smallest value in a column", needs: ["number"] },
+  { id: "average", label: "Average", symbol: "≈", hint: "Average, total and middle value", needs: ["number"] },
+  { id: "compare_groups", label: "Compare groups", symbol: "⇄", hint: "Totals by category or region", needs: ["number", "group"] },
+  { id: "trend", label: "Trend", symbol: "↗", hint: "How a value changes over time", needs: ["number", "date"] },
+  { id: "why_changed", label: "Why it changed", symbol: "Δ", hint: "What drove a rise or a fall", needs: ["number", "date"] },
+  { id: "health_check", label: "Health check", symbol: "✚", hint: "Blanks, repeats and odd values", needs: [] },
+];
+
+const NEED_WORDS = { number: "a number column", group: "a text column to group by", date: "a date column" };
+const MONEY_NAME = /sales|revenue|amount|profit|price|cost|income|spend|salary|fee|expense|turnover/i;
+
+function QuickAnalysis({ profile, datasetId, server, previewOnly, onRun, onRetry }) {
+  const [active, setActive] = useState(null);
+  const [column, setColumn] = useState("");
+  const [by, setBy] = useState("");
+  const [periods, setPeriods] = useState([]); // for "Why it changed": the months/weeks available in the date column
+  const [periodA, setPeriodA] = useState("");
+  const [periodB, setPeriodB] = useState("");
+  const [dimension, setDimension] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const cols = profile?.columns || [];
+  const pools = {
+    number: cols.filter((item) => item.kind === "number"),
+    group: cols.filter((item) => item.kind === "text" || item.kind === "yesno"),
+    date: cols.filter((item) => item.kind === "date"),
+  };
+  const missing = (action) => action.needs.find((need) => !pools[need].length);
+
+  // "Why it changed": list the periods of the chosen date column so people can pick what to compare.
+  useEffect(() => {
+    if (active !== "why_changed" || !by || !datasetId) return undefined;
+    let cancelled = false;
+    getPeriods(datasetId, by)
+      .then((data) => !cancelled && setPeriods([...data.periods].reverse()))
+      .catch(() => !cancelled && setPeriods([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [active, by, datasetId]);
+
+  function choose(action) {
+    setError("");
+    if (action.id === "health_check") {
+      setActive(null);
+      run({ action: action.id });
+      return;
+    }
+    setActive(action.id);
+    setPeriods([]);
+    setPeriodA("");
+    setPeriodB("");
+    setDimension("");
+    setColumn((pools.number.find((item) => MONEY_NAME.test(item.name)) || pools.number[0] || {}).name || "");
+    const groups = pools.group.filter((item) => item.distinct_count > 1);
+    setBy(
+      action.id === "trend" || action.id === "why_changed"
+        ? pools.date[0]?.name || ""
+        : (groups[0] || pools.group[0] || {}).name || ""
+    );
+  }
+
+  async function run(request) {
+    setBusy(true);
+    setError("");
+    const message = await onRun(request);
+    setBusy(false);
+    if (message) setError(message);
+  }
+
+  function submit(event) {
+    event.preventDefault();
+    const request = { action: active, column };
+    if (active === "compare_groups" || active === "trend" || active === "why_changed") request.by = by;
+    if (active === "why_changed") {
+      if (periodA && periodA === periodB) {
+        setError("Pick two different periods to compare.");
+        return;
+      }
+      if (periodA) request.period_a = periodA;
+      if (periodB) request.period_b = periodB;
+      if (dimension) request.dimension = dimension;
+    }
+    run(request);
+  }
+
+  const action = QUICK_ACTIONS.find((item) => item.id === active);
+  let status = null;
+  if (previewOnly) status = "This file is a preview only. Start the Hannah backend and upload it again to use quick analysis.";
+  else if (server === "offline") status = "Hannah's server isn't running, so quick analysis is unavailable.";
+  else if (server === "checking" || !profile) status = "Reading your columns…";
+
+  return (
+    <section className="panel quick-panel">
+      <div className="panel-heading">
+        <div>
+          <h2>Quick analysis</h2>
+          <p>One click, a clear answer. Every number is calculated on your full dataset.</p>
+        </div>
+        <span className="small-symbol">⚡</span>
+      </div>
+
+      {status ? (
+        <p className="quick-status">
+          {status}{" "}
+          {server === "offline" && (
+            <button className="text-button" onClick={onRetry}>Try again</button>
+          )}
+        </p>
+      ) : (
+        <>
+          <div className="quick-grid">
+            {QUICK_ACTIONS.map((item) => {
+              const lacking = missing(item);
+              return (
+                <button
+                  key={item.id}
+                  className={`quick-button ${active === item.id ? "quick-button-active" : ""}`}
+                  onClick={() => choose(item)}
+                  disabled={busy || Boolean(lacking)}
+                  title={lacking ? `This file has no ${NEED_WORDS[lacking]}.` : item.hint}
+                >
+                  <span className="quick-symbol">{item.symbol}</span>
+                  <strong>{item.label}</strong>
+                  <small>{lacking ? `Needs ${NEED_WORDS[lacking]}` : item.hint}</small>
+                </button>
+              );
+            })}
+          </div>
+
+          {action && (
+            <form className="quick-form" onSubmit={submit}>
+              <label>
+                <span>{action.id === "compare_groups" ? "Measure" : action.id === "trend" || action.id === "why_changed" ? "Value to track" : "Column"}</span>
+                <select value={column} onChange={(event) => setColumn(event.target.value)}>
+                  {pools.number.map((item) => <option key={item.name}>{item.name}</option>)}
+                </select>
+              </label>
+              {action.id === "compare_groups" && (
+                <label>
+                  <span>Group by</span>
+                  <select value={by} onChange={(event) => setBy(event.target.value)}>
+                    {pools.group.map((item) => <option key={item.name}>{item.name}</option>)}
+                  </select>
+                </label>
+              )}
+              {(action.id === "trend" || action.id === "why_changed") && (
+                <label>
+                  <span>Date column</span>
+                  <select value={by} onChange={(event) => setBy(event.target.value)}>
+                    {pools.date.map((item) => <option key={item.name}>{item.name}</option>)}
+                  </select>
+                </label>
+              )}
+              {action.id === "why_changed" && (
+                <>
+                  <label>
+                    <span>Compare</span>
+                    <select value={periodB} onChange={(event) => setPeriodB(event.target.value)}>
+                      <option value="">Latest complete period</option>
+                      {periods.map((item) => (
+                        <option key={item.value} value={item.value}>{item.label}{item.complete ? "" : " (incomplete)"}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>With</span>
+                    <select value={periodA} onChange={(event) => setPeriodA(event.target.value)}>
+                      <option value="">The period before</option>
+                      {periods.map((item) => (
+                        <option key={item.value} value={item.value}>{item.label}{item.complete ? "" : " (incomplete)"}</option>
+                      ))}
+                    </select>
+                  </label>
+                  {pools.group.length > 0 && (
+                    <label>
+                      <span>Break down by</span>
+                      <select value={dimension} onChange={(event) => setDimension(event.target.value)}>
+                        <option value="">Clearest split (automatic)</option>
+                        {pools.group.map((item) => <option key={item.name}>{item.name}</option>)}
+                      </select>
+                    </label>
+                  )}
+                </>
+              )}
+              <button className="button button-primary" type="submit" disabled={busy || !column}>
+                {busy ? "Working…" : `Run ${action.label.toLowerCase()}`}
+              </button>
+            </form>
+          )}
+          {busy && !action && <p className="quick-status">Checking your data…</p>}
+          {error && <p className="quick-error" role="alert">{error}</p>}
+        </>
+      )}
+    </section>
+  );
+}
+
+const CHART_TITLES = {
+  line: ["Over time", "Totals for each period."],
+  waterfall: ["What drove the change", "Each bar shows how much a group added (green) or took away (orange)."],
+  bar: ["Breakdown", "Values grouped by category."],
+};
+
+function ResultCard({ result, showMethod, onToggleMethod, onRows }) {
+  const hasMethod = Boolean(result.method) || result.assumptions.length > 0;
+  return (
+    <>
+      <section className="panel result-summary">
+        <div className="result-heading">
+          <div>
+            <p className="eyebrow">ANALYSIS RESULT</p>
+            <h2>{result.title}</h2>
+            <p>{result.question}</p>
+          </div>
+          <span className="result-tag">{result.tag}</span>
+        </div>
+        {result.metric && <div className="result-value">{result.metric}</div>}
+        <p className="result-explanation">{result.summary}</p>
+
+        {result.extras.length > 0 && (
+          <div className="result-extras">
+            {result.extras.map((item) => (
+              <div key={item.label}>
+                <small>{item.label}</small>
+                <strong>{item.display}</strong>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {result.notes.length > 0 && (
+          <ul className="result-notes">
+            {result.notes.map((note) => <li key={note}>{note}</li>)}
+          </ul>
+        )}
+
+        {(result.drill || hasMethod) && (
+          <div className="result-links">
+            {result.drill && (
+              <button className="text-button" onClick={() => onRows(result.drill.request, result.title)}>
+                {result.drill.label} →
+              </button>
+            )}
+            {hasMethod && (
+              <button className="text-button" onClick={onToggleMethod}>
+                {showMethod ? "Hide how this was calculated ↑" : "How this was calculated ↓"}
+              </button>
+            )}
+          </div>
+        )}
+        {hasMethod && showMethod && (
+          <div className="method-view">
+            {result.method && <p>{result.method}</p>}
+            {result.assumptions.length > 0 && (
+              <ul>{result.assumptions.map((item) => <li key={item}>{item}</li>)}</ul>
+            )}
+          </div>
+        )}
+      </section>
+
+      {result.chart && (
+        <section className="panel chart-panel result-chart">
+          <div className="panel-heading">
+            <div>
+              <h2>{CHART_TITLES[result.chart.type]?.[0] || "Breakdown"}</h2>
+              <p>{CHART_TITLES[result.chart.type]?.[1] || "Values grouped by category."}</p>
+            </div>
+          </div>
+          {result.chart.type === "line" && <LineChart data={result.chart.data} />}
+          {result.chart.type === "waterfall" && <WaterfallChart data={result.chart.data} />}
+          {result.chart.type !== "line" && result.chart.type !== "waterfall" && <BarChart data={result.chart.data} />}
+        </section>
+      )}
+
+      {result.tables.map((table, index) => (
+        <section className="panel table-panel result-chart" key={index}>
+          <DataTable
+            rows={table.rows}
+            columns={table.columns}
+            rowRequests={table.rowRequests}
+            onOpenRows={onRows}
+          />
+        </section>
+      ))}
+    </>
+  );
+}
+
+function LineChart({ data }) {
+  if (!data.length) return null;
+  const width = 960;
+  const height = 220;
+  const pad = { left: 8, right: 8, top: 14, bottom: 10 };
+  const values = data.map((item) => Number(item.value) || 0);
+  const max = Math.max(...values, 1);
+  const min = Math.min(...values, 0);
+  const span = max - min || 1;
+  const last = data.length - 1;
+  const x = (i) => pad.left + (last ? (i / last) * (width - pad.left - pad.right) : (width - pad.left - pad.right) / 2);
+  const y = (v) => pad.top + (1 - (v - min) / span) * (height - pad.top - pad.bottom);
+  const base = y(0);
+  const line = values.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  const labelAt = [...new Set([0, Math.floor(last / 2), last])];
+  const peak = data[values.indexOf(max)];
+  const low = data[values.indexOf(Math.min(...values))];
+
+  return (
+    <div className="line-chart">
+      <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label={`Line chart of ${data.length} periods`}>
+        <line className="line-base" x1={pad.left} x2={width - pad.right} y1={base} y2={base} />
+        <polygon className="line-area" points={`${x(0).toFixed(1)},${base} ${line} ${x(last).toFixed(1)},${base}`} />
+        <polyline className="line-stroke" points={line} />
+        {data.length <= 40 &&
+          data.map((item, i) => (
+            <line className="line-dot" key={i} x1={x(i)} x2={x(i)} y1={y(values[i])} y2={y(values[i])}>
+              <title>{`${item.label}: ${item.display}`}</title>
+            </line>
+          ))}
+      </svg>
+      <div className="line-labels">
+        {labelAt.map((i) => <span key={i}>{data[i].label}</span>)}
+      </div>
+      <div className="line-caption">
+        <span>Highest: <strong>{peak.label}</strong> · {peak.display}</span>
+        <span>Lowest: <strong>{low.label}</strong> · {low.display}</span>
+      </div>
+    </div>
+  );
+}
+
+function DataTable({ rows, columns, rowRequests, onOpenRows }) {
   if (!rows.length) {
     return <EmptyState title="No matching records" text="Try a different search term." />;
   }
+  const linked = Boolean(rowRequests && onOpenRows);
+  const open = (index) => onOpenRows(rowRequests[index], String(rows[index][columns[0]] ?? "These rows"));
 
   return (
     <div className="table-scroll">
       <table>
         <thead>
-          <tr>{columns.map((column) => <th key={column}>{column}</th>)}</tr>
+          <tr>
+            {columns.map((column) => <th key={column}>{column}</th>)}
+            {linked && <th className="row-action-head"><span className="sr-only">Rows</span></th>}
+          </tr>
         </thead>
         <tbody>
-          {rows.map((row, index) => (
-            <tr key={index}>
-              {columns.map((column) => (
-                <td key={column}>
-                  {typeof row[column] === "number" ? number(row[column]) : String(row[column] ?? "—")}
-                </td>
-              ))}
-            </tr>
-          ))}
+          {rows.map((row, index) => {
+            const clickable = linked && Boolean(rowRequests[index]);
+            return (
+              <tr key={index} className={clickable ? "row-clickable" : ""} onClick={clickable ? () => open(index) : undefined}>
+                {columns.map((column) => (
+                  <td key={column}>
+                    {typeof row[column] === "number" ? number(row[column]) : String(row[column] ?? "—")}
+                  </td>
+                ))}
+                {linked && (
+                  <td className="row-action">
+                    {clickable && (
+                      <button
+                        className="text-button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          open(index);
+                        }}
+                      >
+                        View rows ›
+                      </button>
+                    )}
+                  </td>
+                )}
+              </tr>
+            );
+          })}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+function WaterfallChart({ data }) {
+  const bars = data.reduce((list, item) => {
+    const value = Number(item.value) || 0;
+    const previous = list.length ? list[list.length - 1].to : 0;
+    // a total bar stands on the baseline; a step floats from where the last bar ended
+    return [...list, item.kind === "total" ? { ...item, value, from: 0, to: value } : { ...item, value, from: previous, to: previous + value }];
+  }, []);
+  const ends = bars.flatMap((bar) => [bar.from, bar.to]);
+  const low = Math.min(0, ...ends);
+  const span = (Math.max(...ends, 1) - low) || 1;
+  const at = (v) => ((v - low) / span) * 100;
+
+  return (
+    <div className="waterfall" role="img" aria-label="Waterfall chart showing how each group changed the total">
+      {bars.map((bar, index) => {
+        const tone = bar.kind === "total" ? "wf-total" : bar.value >= 0 ? "wf-up" : "wf-down";
+        return (
+          <div className="wf-row" key={index}>
+            <span className="wf-label" title={bar.label}>{bar.label}</span>
+            <div className="wf-track">
+              <div
+                className={`wf-bar ${tone}`}
+                style={{ left: `${at(Math.min(bar.from, bar.to))}%`, width: `${Math.max(Math.abs(at(bar.to) - at(bar.from)), 0.8)}%` }}
+              />
+            </div>
+            <span className={`wf-value ${tone}-text`}>{bar.display}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function InsightsPanel({ state, onAction }) {
+  const [busy, setBusy] = useState("");
+  if (state.status === "idle") return null;
+  if (state.status === "error") {
+    return (
+      <section className="panel insights-panel">
+        <p className="quick-status">
+          Hannah couldn't check this file for insights. If you just updated the app, restart the backend (the uvicorn window) and refresh this page.
+        </p>
+      </section>
+    );
+  }
+
+  if (state.status === "loading") {
+    return (
+      <section className="panel insights-panel">
+        <p className="quick-status thinking">Hannah is reading your data<span>.</span><span>.</span><span>.</span></p>
+      </section>
+    );
+  }
+
+  const { summary, insights, checked } = state.data;
+  async function act(item, action) {
+    setBusy(`${item.id}:${action.label}`);
+    await onAction(item, action);
+    setBusy("");
+  }
+
+  return (
+    <section className="panel insights-panel">
+      <div className="panel-heading">
+        <div>
+          <h2>{summary}</h2>
+          <p>Checked on every row of your file with plain statistics, so nothing here is a guess.</p>
+        </div>
+        <span className="small-symbol">✦</span>
+      </div>
+
+      {insights.length === 0 ? (
+        <p className="quick-status">Hannah looked for {checked.join(", ")}. Nothing stood out.</p>
+      ) : (
+        <div className="insight-list">
+          {insights.map((item) => (
+            <article className={`insight-card insight-${item.severity}`} key={item.id}>
+              <h3>{item.title}</h3>
+              <p>{item.detail}</p>
+              <div className="insight-actions">
+                {item.actions.map((action) => (
+                  <button
+                    key={action.label}
+                    className="chip-button"
+                    disabled={Boolean(busy)}
+                    onClick={() => act(item, action)}
+                  >
+                    {busy === `${item.id}:${action.label}` ? "Working…" : action.label}
+                  </button>
+                ))}
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function RowsDrawer({ view, onClose, onMore }) {
+  const shown = view.rows.length;
+  return (
+    <div className="drawer-backdrop" onClick={onClose}>
+      <aside
+        className="drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Rows: ${view.title}`}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="drawer-head">
+          <div>
+            <p className="eyebrow">THE ROWS BEHIND THIS NUMBER</p>
+            <h2>{view.title}</h2>
+          </div>
+          <button className="button" onClick={onClose} autoFocus>Close</button>
+        </div>
+
+        {view.status === "loading" && <p className="quick-status">Fetching the rows…</p>}
+        {view.status === "error" && <p className="quick-error" role="alert">{view.error}</p>}
+
+        {(view.status === "ready" || view.status === "loadingMore") && (
+          <>
+            <p className="drawer-scope">
+              <strong>{number(view.total)}</strong> {view.total === 1 ? "row" : "rows"} · {view.scope}
+              {view.sortedBy ? ` · sorted by ${view.sortedBy}` : ""}
+            </p>
+            {view.notes.map((note) => <p className="drawer-note" key={note}>{note}</p>)}
+            <DataTable rows={view.rows} columns={view.columns} />
+            <div className="drawer-foot">
+              <span>Showing {number(shown)} of {number(view.total)}</span>
+              {view.hasMore && (
+                <button className="button" onClick={onMore} disabled={view.status === "loadingMore"}>
+                  {view.status === "loadingMore" ? "Loading…" : "Show more"}
+                </button>
+              )}
+            </div>
+            {view.error && <p className="quick-error" role="alert">{view.error}</p>}
+          </>
+        )}
+      </aside>
     </div>
   );
 }
